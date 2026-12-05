@@ -13,6 +13,9 @@ except Exception:
     HAS_SKLEARN = False
 
 QUANTILES = [0.10, 0.25, 0.50, 0.75, 0.90]
+INDIVIDUAL_ALGOS = ["GradientBoosting", "RandomForest", "WeightedKNN"]
+ENSEMBLE_ALGO = "WeightedEnsemble"
+ENSEMBLE_DISPLAY_LABEL = "Ensemble Learning – Gradient Boosting + Random Forest + Weighted KNN"
 CHAMPION_BUNDLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "champion_bundle.pkl")
 
 CAT_VALUES = {
@@ -59,10 +62,78 @@ def _quantile_val(vals, q):
     return float(s[lo] + (s[hi] - s[lo]) * (pos - lo))
 
 
+def compute_regression_metrics(y_true, y_pred):
+    """Computes MAE, RMSE, and R^2 on chronological validation targets."""
+    n = len(y_true)
+    if n == 0 or len(y_pred) != n:
+        return {"mae": 0.0, "rmse": 0.0, "r2": 0.0}
+
+    yt = [float(v) for v in y_true]
+    yp = [float(v) for v in y_pred]
+
+    mae = statistics.mean(abs(a - b) for a, b in zip(yt, yp))
+    mse = statistics.mean((a - b) ** 2 for a, b in zip(yt, yp))
+    rmse = math.sqrt(max(0.0, mse))
+
+    y_mean = statistics.mean(yt)
+    ss_tot = sum((a - y_mean) ** 2 for a in yt)
+    ss_res = sum((a - b) ** 2 for a, b in zip(yt, yp))
+    if ss_tot <= 1e-12:
+        r2 = 1.0 if ss_res <= 1e-12 else 0.0
+    else:
+        r2 = 1.0 - (ss_res / ss_tot)
+
+    return {
+        "mae": round(mae, 2),
+        "rmse": round(rmse, 2),
+        "r2": round(r2, 4),
+    }
+
+
+def compute_validation_weights(algo_maes, active_algos=None):
+    """
+    Calculates non-negative weights (W1, W2, W3) summing to 1.0 strictly from
+    prior chronological validation MAE values using inverse-error weighting:
+      w_i proportional to 1 / (mae_i + eps).
+    Excludes final holdout/test data to prevent leakage.
+    """
+    algos = list(active_algos) if active_algos else list(INDIVIDUAL_ALGOS)
+    valid = []
+    for a in algos:
+        err = algo_maes.get(a)
+        if err is not None and math.isfinite(float(err)) and float(err) >= 0.0:
+            valid.append((a, float(err)))
+
+    if not valid:
+        eq = round(1.0 / len(INDIVIDUAL_ALGOS), 4)
+        weights = {a: eq for a in INDIVIDUAL_ALGOS}
+        weights[INDIVIDUAL_ALGOS[0]] = round(1.0 - sum(weights[k] for k in INDIVIDUAL_ALGOS[1:]), 4)
+        return weights
+
+    eps = 1e-3
+    inv_scores = {a: 1.0 / (err + eps) for a, err in valid}
+    total_inv = sum(inv_scores.values())
+
+    weights = {a: 0.0 for a in INDIVIDUAL_ALGOS}
+    if total_inv <= 0.0:
+        eq = 1.0 / len(valid)
+        for a, _ in valid:
+            weights[a] = round(eq, 4)
+    else:
+        for a, _ in valid:
+            weights[a] = round(inv_scores[a] / total_inv, 4)
+
+    active_keys = [a for a, _ in valid]
+    top_key = max(active_keys, key=lambda k: weights[k])
+    residual = round(1.0 - sum(weights.values()), 4)
+    weights[top_key] = round(max(0.0, weights[top_key] + residual), 4)
+    return weights
+
+
 class _FallbackSklearnQuantileRegressor:
     """
-    Pure-Python fallback ONLY used if Windows Smart App Control blocks sklearn's C-extension DLLs.
-    Implements exact subgradient boosting for pinball (quantile) loss with quantile-optimal leaf values.
+    Pure-Python fallback ONLY used if sklearn's C-extension DLLs are blocked.
+    Implements subgradient boosting for pinball (quantile) loss.
     """
 
     def __init__(self, n_estimators=45, learning_rate=0.1, max_depth=3, alpha=0.5, random_state=42):
@@ -180,7 +251,7 @@ class _FallbackKNNWrapper:
 
 
 class ScaledKNNModel:
-    """Wraps sklearn KNeighborsRegressor with StandardScaler and exposes .kneighbors(X_raw) cleanly."""
+    """Wraps sklearn KNeighborsRegressor with StandardScaler and exposes .kneighbors(X_raw)."""
 
     def __init__(self, k=9):
         self.k = k
@@ -191,7 +262,7 @@ class ScaledKNNModel:
     def fit(self, X, y):
         if HAS_SKLEARN:
             Xs = self.scaler.fit_transform(X)
-            self.knn = KNeighborsRegressor(n_neighbors=min(self.k, len(X)), weights="distance")
+            self.knn = KNeighborsRegressor(n_neighbors=max(1, min(self.k, len(X))), weights="distance")
             self.knn.fit(Xs, y)
         else:
             self._fallback = _FallbackKNNWrapper(k=self.k).fit(X, y)
@@ -211,7 +282,71 @@ class ScaledKNNModel:
         return self._fallback.predict(X_raw)
 
 
-def _fit_point_model(algo_name, X_tr, y_tr, X_va):
+class WeightedEnsembleModel:
+    """
+    Combines Gradient Boosting, Random Forest, and Weighted KNN via non-negative
+    validation-derived weights summing to 1.0, with safe fallback if an estimator fails.
+    """
+
+    def __init__(self, weights=None, knn_k=9):
+        self.raw_weights = dict(weights) if weights else {
+            "GradientBoosting": round(1.0 / 3.0, 4),
+            "RandomForest": round(1.0 / 3.0, 4),
+            "WeightedKNN": round(1.0 / 3.0, 4),
+        }
+        self.knn_k = knn_k
+        self.models = {}
+        self.active_weights = {}
+        self._mean_fallback = 0.0
+
+    def fit(self, X, y):
+        self._mean_fallback = max(0.0, float(statistics.mean(y)) if y else 0.0)
+        fitted = {}
+        for algo in INDIVIDUAL_ALGOS:
+            try:
+                _, mdl = _fit_single_model(algo, X, y, X[:1])
+                fitted[algo] = mdl
+            except Exception:
+                continue
+
+        self.models = fitted
+        if not fitted:
+            self.active_weights = {}
+            return self
+
+        usable = {k: max(0.0, float(self.raw_weights.get(k, 0.0))) for k in fitted}
+        total = sum(usable.values())
+        if total <= 0.0:
+            eq = 1.0 / len(fitted)
+            self.active_weights = {k: eq for k in fitted}
+        else:
+            self.active_weights = {k: v / total for k, v in usable.items()}
+        return self
+
+    def predict(self, X):
+        if not X:
+            return []
+        if not self.models or not self.active_weights:
+            return [self._mean_fallback] * len(X)
+
+        comp = {}
+        for algo in self.active_weights:
+            mdl = self.models.get(algo)
+            if mdl is None:
+                comp[algo] = [self._mean_fallback] * len(X)
+                continue
+            try:
+                comp[algo] = [max(0.0, float(v)) for v in mdl.predict(X)]
+            except Exception:
+                comp[algo] = [self._mean_fallback] * len(X)
+
+        return [
+            max(0.0, float(sum(w * comp[algo][i] for algo, w in self.active_weights.items())))
+            for i in range(len(X))
+        ]
+
+
+def _fit_single_model(algo_name, X_tr, y_tr, X_va):
     if HAS_SKLEARN:
         if algo_name == "GradientBoosting":
             mdl = GradientBoostingRegressor(
@@ -222,32 +357,37 @@ def _fit_point_model(algo_name, X_tr, y_tr, X_va):
                 random_state=42,
             )
             mdl.fit(X_tr, y_tr)
-            preds = [max(0.0, float(v)) for v in mdl.predict(X_va)]
-            return preds, mdl
+            return [max(0.0, float(v)) for v in mdl.predict(X_va)], mdl
         if algo_name == "RandomForest":
             mdl = RandomForestRegressor(n_estimators=160, max_depth=10, random_state=42)
             mdl.fit(X_tr, y_tr)
-            preds = [max(0.0, float(v)) for v in mdl.predict(X_va)]
-            return preds, mdl
+            return [max(0.0, float(v)) for v in mdl.predict(X_va)], mdl
         mdl = ScaledKNNModel(k=9).fit(X_tr, y_tr)
         return mdl.predict(X_va), mdl
 
-    # Fallback if sklearn DLL is blocked by OS policy
     if algo_name == "GradientBoosting":
-        mdl = _FallbackSklearnQuantileRegressor(n_estimators=45, learning_rate=0.1, max_depth=3, alpha=0.5, random_state=42).fit(X_tr, y_tr)
+        mdl = _FallbackSklearnQuantileRegressor(
+            n_estimators=45, learning_rate=0.1, max_depth=3, alpha=0.5, random_state=42
+        ).fit(X_tr, y_tr)
         return mdl.predict(X_va), mdl
     if algo_name == "RandomForest":
-        mdl = _FallbackSklearnQuantileRegressor(n_estimators=35, learning_rate=0.12, max_depth=4, alpha=0.5, random_state=99).fit(X_tr, y_tr)
+        mdl = _FallbackSklearnQuantileRegressor(
+            n_estimators=35, learning_rate=0.12, max_depth=4, alpha=0.5, random_state=99
+        ).fit(X_tr, y_tr)
         return mdl.predict(X_va), mdl
     mdl = ScaledKNNModel(k=9).fit(X_tr, y_tr)
     return mdl.predict(X_va), mdl
 
 
+def _fit_point_model(algo_name, X_tr, y_tr, X_va, weights=None):
+    if algo_name == ENSEMBLE_ALGO:
+        mdl = WeightedEnsembleModel(weights=weights, knn_k=9).fit(X_tr, y_tr)
+        return mdl.predict(X_va), mdl
+    return _fit_single_model(algo_name, X_tr, y_tr, X_va)
+
+
 def train_quantile_suite(X, y):
-    """
-    Audit #1: Trains 5 separate GradientBoostingRegressor models with loss='quantile'
-    and alpha in {0.10, 0.25, 0.50, 0.75, 0.90}.
-    """
+    """Trains 5 separate GradientBoostingRegressor models for Q10, Q25, Q50, Q75, Q90."""
     q_models = {}
     for q in QUANTILES:
         if HAS_SKLEARN:
@@ -298,12 +438,7 @@ def predict_quantiles_monotonic(q_models, X):
 
 
 def evaluate_quantile_calibration(q_models, X_val, y_val):
-    """
-    Audit #1: Evaluates out-of-sample quantile calibration on chronological validation data:
-    - Empirical coverage of the 80% prediction interval [q10, q90] (ideal = 80.0%)
-    - Empirical quantile frequencies for each alpha
-    - Mean pinball loss across all 5 quantiles
-    """
+    """Evaluates out-of-sample 80% interval coverage, pinball loss, and monotonicity."""
     q_preds = predict_quantiles_monotonic(q_models, X_val)
     n = max(1, len(y_val))
     in_80_band = 0
@@ -337,55 +472,89 @@ def evaluate_quantile_calibration(q_models, X_val, y_val):
     }
 
 
+def _select_champion_algo(metrics_by_model):
+    """
+    Promotes WeightedEnsemble only when it outperforms every individual model on
+    chronological validation MAE (with RMSE and R^2 tie-breakers). Otherwise retains
+    the best individual model.
+    """
+    best_individual = min(
+        INDIVIDUAL_ALGOS,
+        key=lambda m: (
+            metrics_by_model[m]["mae"],
+            metrics_by_model[m]["rmse"],
+            -metrics_by_model[m]["r2"],
+        ),
+    )
+    ens_m = metrics_by_model.get(ENSEMBLE_ALGO)
+    ind_m = metrics_by_model[best_individual]
+
+    if ens_m is not None:
+        if (ens_m["mae"], ens_m["rmse"], -ens_m["r2"]) < (ind_m["mae"], ind_m["rmse"], -ind_m["r2"]):
+            return ENSEMBLE_ALGO, True, best_individual
+
+    return best_individual, False, best_individual
+
+
 def run_walk_forward_benchmark(records, n_folds=4, val_size=30):
     """
-    Audit #3: Evaluates GradientBoosting, RandomForest, and WeightedKNN on identical chronological
-    walk-forward windows, selects `best_algo`, and generates final validation predictions using
-    that exact `best_algo`.
+    Evaluates GradientBoosting, RandomForest, WeightedKNN, and WeightedEnsemble on
+    identical chronological splits without test leakage during weight estimation.
     """
-    candidates = ["GradientBoosting", "RandomForest", "WeightedKNN"]
-    oof_errors = {c: [] for c in candidates}
-    base_errors = []
-
+    all_models = INDIVIDUAL_ALGOS + [ENSEMBLE_ALGO]
     X_all = [encode_row(r) for r in records]
     y_all = [float(r["ActualMeals"]) for r in records]
     total = len(records)
     folds_run = 0
 
-    for fold in range(n_folds):
+    fold_mae_accum = {m: [] for m in INDIVIDUAL_ALGOS}
+    for fold in range(1, n_folds + 1):
         val_end = total - fold * val_size
         val_start = val_end - val_size
-        if val_start < 60:
+        if val_start < 60 or val_end <= val_start:
             break
         folds_run += 1
         X_tr, y_tr = X_all[:val_start], y_all[:val_start]
         X_va, y_va = X_all[val_start:val_end], y_all[val_start:val_end]
 
-        naive_val = statistics.mean(y_tr[-7:])
-        for y in y_va:
-            base_errors.append(abs(y - naive_val))
+        for m in INDIVIDUAL_ALGOS:
+            preds, _ = _fit_single_model(m, X_tr, y_tr, X_va)
+            fold_mae_accum[m].append(statistics.mean(abs(y - p) for y, p in zip(y_va, preds)))
 
-        for c in candidates:
-            preds, _ = _fit_point_model(c, X_tr, y_tr, X_va)
-            for y, p in zip(y_va, preds):
-                oof_errors[c].append(abs(y - p))
-
-    summary = {c: round(statistics.mean(oof_errors[c]), 1) for c in candidates}
-    summary["Baseline7D"] = round(statistics.mean(base_errors), 1)
-    best_algo = min(candidates, key=lambda k: summary[k])
+    prior_maes = {
+        m: (statistics.mean(errs) if errs else 25.0)
+        for m, errs in fold_mae_accum.items()
+    }
+    ensemble_weights = compute_validation_weights(prior_maes, active_algos=INDIVIDUAL_ALGOS)
 
     split_idx = max(60, total - val_size)
     X_tr_last, y_tr_last = X_all[:split_idx], y_all[:split_idx]
     X_va_last, y_va_last = X_all[split_idx:], y_all[split_idx:]
+    if folds_run == 0 and len(X_tr_last) >= 20:
+        folds_run = 1
 
-    # Generate validation trajectories using the ACTUAL selected winner (`best_algo`) plus RF comparator
-    winner_preds, _ = _fit_point_model(best_algo, X_tr_last, y_tr_last, X_va_last)
-    rf_preds, _ = _fit_point_model("RandomForest", X_tr_last, y_tr_last, X_va_last)
-    knn_preds, _ = _fit_point_model("WeightedKNN", X_tr_last, y_tr_last, X_va_last)
+    naive_val = statistics.mean(y_tr_last[-7:]) if y_tr_last else 0.0
+    base_preds = [naive_val] * len(y_va_last)
 
-    # Also evaluate quantile calibration strictly out-of-sample on the same validation window
+    holdout_preds_map = {}
+    metrics_by_model = {}
+    for m in all_models:
+        preds, _ = _fit_point_model(m, X_tr_last, y_tr_last, X_va_last, weights=ensemble_weights)
+        holdout_preds_map[m] = preds
+        metrics_by_model[m] = compute_regression_metrics(y_va_last, preds)
+
+    metrics_by_model["Baseline7D"] = compute_regression_metrics(y_va_last, base_preds)
+    mae_scores = {k: v["mae"] for k, v in metrics_by_model.items()}
+    best_algo, ensemble_won, best_individual = _select_champion_algo(metrics_by_model)
+
     val_q_models = train_quantile_suite(X_tr_last, y_tr_last)
     calibration = evaluate_quantile_calibration(val_q_models, X_va_last, y_va_last)
+
+    gb_p = holdout_preds_map["GradientBoosting"]
+    rf_p = holdout_preds_map["RandomForest"]
+    knn_p = holdout_preds_map["WeightedKNN"]
+    ens_p = holdout_preds_map[ENSEMBLE_ALGO]
+    champ_p = holdout_preds_map[best_algo]
 
     val_rows = []
     for offset, row in enumerate(records[split_idx:]):
@@ -396,15 +565,21 @@ def run_walk_forward_benchmark(records, n_folds=4, val_size=30):
             "ActualMeals": int(row["ActualMeals"]),
             "WasteMeals": int(row["WasteMeals"]),
             "WinnerAlgo": best_algo,
-            "WinnerPred": int(round(winner_preds[offset])),
-            "RFPred": int(round(rf_preds[offset])),
-            "KNNPred": int(round(knn_preds[offset])),
+            "WinnerPred": int(round(champ_p[offset])),
+            "EnsemblePred": int(round(ens_p[offset])),
+            "GBPred": int(round(gb_p[offset])),
+            "RFPred": int(round(rf_p[offset])),
+            "KNNPred": int(round(knn_p[offset])),
         })
 
     return {
         "best_algo": best_algo,
-        "best_mae": summary[best_algo],
-        "mae_scores": summary,
+        "best_individual_algo": best_individual,
+        "ensemble_won": ensemble_won,
+        "ensemble_weights": ensemble_weights,
+        "best_mae": metrics_by_model[best_algo]["mae"],
+        "mae_scores": mae_scores,
+        "metrics_by_model": metrics_by_model,
         "n_folds": folds_run,
         "val_rows": val_rows,
         "calibration": calibration,
@@ -412,20 +587,14 @@ def run_walk_forward_benchmark(records, n_folds=4, val_size=30):
 
 
 def evaluate_model_on_window(bundle, records, val_size=30):
-    """
-    Audit #2: Evaluates any persisted champion or candidate model bundle on the exact same
-    chronological validation holdout window.
-    """
     split_idx = max(60, len(records) - val_size)
     val_slice = records[split_idx:]
     X_va = [encode_row(r) for r in val_slice]
     y_va = [float(r["ActualMeals"]) for r in val_slice]
 
-    # Prefer out-of-sample holdout model stored in bundle if available, else point_model
     eval_mdl = bundle.get("holdout_point_model") or bundle["point_model"]
     preds = [max(0.0, float(v)) for v in eval_mdl.predict(X_va)]
-    mae = round(statistics.mean(abs(y - p) for y, p in zip(y_va, preds)), 2)
-    return mae
+    return round(statistics.mean(abs(y - p) for y, p in zip(y_va, preds)), 2)
 
 
 def save_champion_bundle(bundle, path=CHAMPION_BUNDLE_PATH):
@@ -475,53 +644,66 @@ def _detect_waste_anomalies(records):
     return anomalies
 
 
+def _count_provenance(records):
+    return {
+        "SIMULATED": sum(1 for r in records if r.get("DataSource") == "SIMULATED"),
+        "CSV_IMPORT": sum(1 for r in records if r.get("DataSource") == "CSV_IMPORT"),
+        "ACTUAL_KITCHEN_LOG": sum(1 for r in records if r.get("DataSource") == "ACTUAL_KITCHEN_LOG"),
+    }
+
+
 def champion_challenger_evaluate(
     records,
     bundle_path=CHAMPION_BUNDLE_PATH,
     force_reject_for_test=False,
 ):
-    """
-    Audit #2:
-    - Trains a candidate challenger bundle on `records`.
-    - Loads the persisted incumbent champion bundle (if one exists).
-    - Evaluates BOTH challenger and incumbent champion on the SAME chronological validation window.
-    - Promotes challenger ONLY when candidate_mae <= champion_mae (or no champion exists yet).
-    - If rejected, retains and returns the persisted champion bundle so a rejected model is NEVER active.
-    """
     bench = run_walk_forward_benchmark(records)
     best_algo = bench["best_algo"]
+    weights = bench["ensemble_weights"]
 
     X_all = [encode_row(r) for r in records]
     y_all = [float(r["ActualMeals"]) for r in records]
     split_idx = max(60, len(records) - 30)
 
-    # Train holdout point model strictly on [:split_idx] for fair same-window comparison
-    _, holdout_point_model = _fit_point_model(best_algo, X_all[:split_idx], y_all[:split_idx], X_all[split_idx:])
-    # Train production point model, RF diagnostics, quantile suite & KNN index on full dataset
-    _, prod_point_model = _fit_point_model(best_algo, X_all, y_all, X_all[-1:])
-    _, rf_model = _fit_point_model("RandomForest", X_all, y_all, X_all[-1:])
+    _, holdout_point_model = _fit_point_model(
+        best_algo, X_all[:split_idx], y_all[:split_idx], X_all[split_idx:], weights=weights
+    )
+    _, prod_point_model = _fit_point_model(
+        best_algo, X_all, y_all, X_all[-1:], weights=weights
+    )
+    _, ensemble_model = _fit_point_model(
+        ENSEMBLE_ALGO, X_all, y_all, X_all[-1:], weights=weights
+    )
+    _, gb_model = _fit_single_model("GradientBoosting", X_all, y_all, X_all[-1:])
+    _, rf_model = _fit_single_model("RandomForest", X_all, y_all, X_all[-1:])
+    knn_model = ScaledKNNModel(k=9).fit(X_all, y_all)
     quantile_models = train_quantile_suite(X_all, y_all)
     knn_index = ScaledKNNModel(k=5).fit(X_all, y_all)
     anomalies = _detect_waste_anomalies(records)
 
-    real_count = sum(1 for r in records if r.get("DataSource") == "ACTUAL_KITCHEN_LOG")
-    csv_count = sum(1 for r in records if r.get("DataSource") == "CSV_IMPORT")
-    sim_count = sum(1 for r in records if r.get("DataSource") == "SIMULATED")
+    prov_counts = _count_provenance(records)
+    real_count = prov_counts["ACTUAL_KITCHEN_LOG"]
 
     candidate_version = f"{best_algo}-v{len(records)}.{real_count}"
     candidate_bundle = {
         "version_id": candidate_version,
         "best_algo": best_algo,
+        "best_individual_algo": bench["best_individual_algo"],
+        "ensemble_won": bench["ensemble_won"],
+        "ensemble_weights": weights,
         "holdout_point_model": holdout_point_model,
         "point_model": prod_point_model,
+        "ensemble_model": ensemble_model,
+        "gb_model": gb_model,
         "rf_model": rf_model,
+        "knn_model": knn_model,
         "quantile_models": quantile_models,
         "knn_index": knn_index,
         "feature_columns": FEATURE_NAMES,
         "train_records": records,
         "anomalies": anomalies,
         "benchmark": bench,
-        "provenance": {"SIMULATED": sim_count, "CSV_IMPORT": csv_count, "ACTUAL_KITCHEN_LOG": real_count},
+        "provenance": prov_counts,
     }
 
     cand_window_mae = evaluate_model_on_window(candidate_bundle, records, val_size=30)
@@ -548,10 +730,8 @@ def champion_challenger_evaluate(
                 "notes": candidate_bundle["reason"],
             }
         else:
-            # Retain incumbent champion and return IT as the active model
+            # Keep incumbent's fitted knn_index, point_model, and train_records consistent
             incumbent["anomalies"] = anomalies
-            incumbent["train_records"] = records
-            incumbent["provenance"] = candidate_bundle["provenance"]
             incumbent["status"] = "CHAMPION_ACTIVE"
             incumbent["promoted"] = False
             incumbent["last_gate_decision"] = "CHALLENGER_REJECTED"
@@ -568,7 +748,6 @@ def champion_challenger_evaluate(
                 "notes": incumbent["reason"],
             }
 
-    # Initial bootstrap champion
     candidate_bundle["status"] = "CHAMPION_ACTIVE"
     candidate_bundle["promoted"] = True
     candidate_bundle["reason"] = f"Initial Champion {candidate_version} (Window MAE ±{cand_window_mae} meals)"
