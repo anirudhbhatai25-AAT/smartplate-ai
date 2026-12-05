@@ -17,7 +17,7 @@ from model import (
     parse_uploaded_csv,
     compute_closed_loop_stats,
 )
-from training import CHAMPION_BUNDLE_PATH
+from training import CHAMPION_BUNDLE_PATH, ENSEMBLE_DISPLAY_LABEL
 from ui_helpers import (
     esc,
     inject_saas_css,
@@ -55,7 +55,7 @@ test_df = [
         "ActualMeals": r["ActualMeals"],
         "WasteMeals": r["WasteMeals"],
         "OptimizedWaste": r["OptimizedWaste"],
-        "KNN_Prediction": r["WinnerPred"],
+        "KNN_Prediction": r.get("EnsemblePred", r["WinnerPred"]),
         "RF_Prediction": r["RFPred"],
     }
     for r in raw_val_rows
@@ -95,15 +95,12 @@ menus_list = [
     "South Indian Meals (Thali)",
 ]
 
-# ==============================================================================
-# 1. GLOSSY ICON-DOCK TOP NAVIGATION BAR
-# ==============================================================================
 nav_items = [
     ("Overview", "📊", "Executive Overview & Impact"),
     ("What-If & Explain", "🔀", "What-If Kitchen Simulator & SmartPlate Explain"),
     ("Waste", "♻️", "Waste Analytics & Anomaly Detection"),
     ("Optimizer", "⚖️", "Quantile Newsvendor Optimizer & Forecast Ticket"),
-    ("Menu & Benchmark", "🍽️", "Menu Waste Intelligence & Model Benchmark"),
+    ("Menu & Benchmark", "🍽️", "Menu Waste Intelligence, Ensemble & Model Benchmark"),
     ("Closed-Loop Data", "🔄", "Closed-Loop Closing Log & Champion-Challenger"),
 ]
 
@@ -140,7 +137,7 @@ with nav_user:
     u1, u2 = st.columns([2.05, 1], vertical_alignment="center")
     with u1:
         active_role = st.selectbox(
-            "Role",
+            "Selected View Mode",
             ["Canteen Manager", "Kitchen Staff", "Administrator"],
             key="active_role",
             label_visibility="collapsed",
@@ -154,7 +151,6 @@ with nav_user:
             <span style="font-size:12px;font-weight:700;color:#0F172A;">{db_short}</span>
         </div>""", unsafe_allow_html=True)
 
-# Stage 1–3 Live Execution for Scenario A (Baseline) & Scenario B (What-If)
 res = predict_and_optimize(
     bundle,
     day_map[st.session_state.sim_day],
@@ -198,15 +194,17 @@ est_margin = (
     + int(round(res["outcomes"]["exp_leftover_meals"] * salvage_unit))
 )
 
-# ==============================================================================
-# WELCOME HEADLINE & PROVENANCE CONTEXT BAR
-# ==============================================================================
 prov = bundle["provenance"]
 cal = bundle["benchmark"]["calibration"]
+ens_weights = res.get("ensemble_weights", bundle.get("ensemble_weights", {}))
+w_gb_pct = round(ens_weights.get("GradientBoosting", 0.0) * 100.0, 1)
+w_rf_pct = round(ens_weights.get("RandomForest", 0.0) * 100.0, 1)
+w_knn_pct = round(ens_weights.get("WeightedKNN", 0.0) * 100.0, 1)
+
 role_subtitles = {
-    "Canteen Manager": "Full decision intelligence: Quantile Newsvendor optimization, What-If simulations & forecast issuance.",
+    "Canteen Manager": "Decision intelligence view: Quantile Newsvendor optimization, What-If simulations & forecast issuance.",
     "Kitchen Staff": f"Shift Execution View: Prepare {res['rec_prep']} meals of {st.session_state.sim_menu} and log post-service closing.",
-    "Administrator": f"Governance View: {db_status_msg} • Provenance: {prov['SIMULATED']} Sim | {prov['CSV_IMPORT']} CSV | {prov['ACTUAL_KITCHEN_LOG']} Actual.",
+    "Administrator": f"Operations View: {db_status_msg} • Records: {prov['SIMULATED']} Seeded/Sim | {prov['CSV_IMPORT']} CSV | {prov['ACTUAL_KITCHEN_LOG']} Actual.",
 }
 
 greet_l, greet_r = st.columns([2.15, 1.35], vertical_alignment="center")
@@ -217,10 +215,10 @@ with greet_l:
             Don't just predict food demand. Make every meal count.
         </div>
         <div style="font-size:13px;color:#475569;margin-top:5px;">
-            Welcome back, <b>{esc(active_role)}</b> • {esc(role_subtitles[active_role])}
+            Active view: <b>{esc(active_role)}</b> • {esc(role_subtitles[active_role])}
         </div>
         <div style="font-size:12.5px;color:#64748B;margin-top:3px;">
-            Active Plan: <b>{esc(st.session_state.sim_day)}</b> • <b>{esc(st.session_state.sim_menu)}</b> ({esc(st.session_state.sim_event)}, {esc(st.session_state.sim_weather)}, {st.session_state.sim_att:,} students)
+            Active Plan: <b>{esc(st.session_state.sim_day)}</b> • <b>{esc(st.session_state.sim_menu)}</b> ({esc(st.session_state.sim_event)}, {esc(st.session_state.sim_weather)}, {st.session_state.sim_att:,} students) • Champion: <b>{esc(bundle['best_algo'])}</b> • Ensemble: <b>{res['ensemble_pred']} meals</b>
         </div>
     </div>""", unsafe_allow_html=True)
 
@@ -228,7 +226,7 @@ with greet_r:
     st.markdown(f"""
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:16px;flex-wrap:wrap;">
         <span class="pill-green">{active_meta[1]} {esc(active_meta[0])}</span>
-        <span class="pill-indigo">Active Champion: {esc(bundle['version_id'])}</span>
+        <span class="pill-indigo">Champion: {esc(bundle['best_algo'])}</span>
         <span class="pill-slate">Actual Closings: {loop_stats['recorded_count']}</span>
     </div>""", unsafe_allow_html=True)
 
@@ -239,7 +237,7 @@ if active_role == "Kitchen Staff":
         <div>
             <span class="pill-green">ACTIVE KITCHEN SHIFT BRIEF</span>
             <span style="font-size:13.5px;font-weight:700;margin-left:10px;">Prepare {res['rec_prep']} meals of {esc(st.session_state.sim_menu)}</span>
-            <span style="font-size:12.5px;color:#475569;margin-left:8px;">(q50 Demand: {res['pred_meals']} • 80% Range: {res['quantiles']['q10']}–{res['quantiles']['q90']} meals)</span>
+            <span style="font-size:12.5px;color:#475569;margin-left:8px;">(q50: {res['pred_meals']} • Ensemble: {res['ensemble_pred']} • 80% Range: {res['quantiles']['q10']}–{res['quantiles']['q90']} meals)</span>
         </div>
     </div>""", unsafe_allow_html=True)
     if ks_r.button("Log Closing Surplus →", type="primary", use_container_width=True):
@@ -250,9 +248,9 @@ elif active_role == "Administrator":
     st.markdown(f"""
     <div class="loop-strip" style="margin-bottom:18px;border-left:4px solid #4F46E5;">
         <div>
-            <span class="pill-indigo">CHAMPION–CHALLENGER GOVERNANCE</span>
+            <span class="pill-indigo">CHAMPION–CHALLENGER STATUS</span>
             <span style="font-size:13px;font-weight:600;margin-left:10px;">Active: <b>{esc(bundle['version_id'])}</b> ({esc(bundle['reason'])})</span>
-            <span style="font-size:12px;color:#475569;margin-left:10px;">• Data Mix: {prov['SIMULATED']} SIMULATED / {prov['CSV_IMPORT']} CSV / {prov['ACTUAL_KITCHEN_LOG']} ACTUAL</span>
+            <span style="font-size:12px;color:#475569;margin-left:10px;">• Weights: GB {w_gb_pct}% / RF {w_rf_pct}% / KNN {w_knn_pct}%</span>
         </div>
     </div>""", unsafe_allow_html=True)
 
@@ -264,9 +262,9 @@ if nav_page == "Overview":
     with k1:
         st.markdown(f"""
         <div class="kpi-card kpi-demand">
-            <div class="kpi-top"><span class="kpi-label">Median Demand (q50)</span><span class="kpi-icon" style="background:#E0E7FF;color:#4F46E5;">📈</span></div>
+            <div class="kpi-top"><span class="kpi-label">Quantile Median (q50)</span><span class="kpi-icon" style="background:#E0E7FF;color:#4F46E5;">📈</span></div>
             <div class="kpi-number">{res['pred_meals']} <span class="kpi-unit">meals</span></div>
-            <div class="kpi-foot"><span class="pill-indigo">80% Band</span> {res['quantiles']['q10']}–{res['quantiles']['q90']} ({cal['coverage_80_pct']}% val. cov.)</div>
+            <div class="kpi-foot"><span class="pill-indigo">Ensemble {res['ensemble_pred']}</span> 80% Band {res['quantiles']['q10']}–{res['quantiles']['q90']}</div>
         </div>""", unsafe_allow_html=True)
     with k2:
         st.markdown(f"""
@@ -278,16 +276,16 @@ if nav_page == "Overview":
     with k3:
         st.markdown(f"""
         <div class="kpi-card kpi-waste">
-            <div class="kpi-top"><span class="kpi-label">Expected Leftovers</span><span class="kpi-icon" style="background:#FFEDD5;color:#EA580C;">♻️</span></div>
+            <div class="kpi-top"><span class="kpi-label">Est. Leftovers (Model Dist.)</span><span class="kpi-icon" style="background:#FFEDD5;color:#EA580C;">♻️</span></div>
             <div class="kpi-number">{exp_leftover} <span class="kpi-unit">meals</span></div>
-            <div class="kpi-foot"><span class="pill-coral">↓ {meals_saved} meals</span> vs legacy rule ({legacy_leftover})</div>
+            <div class="kpi-foot"><span class="pill-coral">↓ {meals_saved} meals</span> est. vs legacy rule ({legacy_leftover})</div>
         </div>""", unsafe_allow_html=True)
     with k4:
         st.markdown(f"""
         <div class="kpi-card kpi-money">
-            <div class="kpi-top"><span class="kpi-label">Surplus Cost Avoided</span><span class="kpi-icon" style="background:#D1FAE5;color:#059669;">₹</span></div>
-            <div class="kpi-number">₹{est_cost_saved:,} <span class="kpi-unit">/ day</span></div>
-            <div class="kpi-foot"><span class="pill-emerald">+{est_co2_saved} kg CO₂e</span> distribution est.</div>
+            <div class="kpi-top"><span class="kpi-label">Est. Surplus Cost Avoided</span><span class="kpi-icon" style="background:#D1FAE5;color:#059669;">₹</span></div>
+            <div class="kpi-number">₹{est_cost_saved:,} <span class="kpi-unit">/ day (est.)</span></div>
+            <div class="kpi-foot"><span class="pill-emerald">~{est_co2_saved} kg CO₂e est.</span> model/assumption est.</div>
         </div>""", unsafe_allow_html=True)
 
     rec_mae_txt = f"±{loop_stats['recorded_mae']} meals MAE" if loop_stats["recorded_mae"] is not None else "Log forecast-linked closing"
@@ -295,26 +293,26 @@ if nav_page == "Overview":
     <div class="sp-panel">
         <div class="sp-panel-head">
             <div>
-                <div class="sp-title">Financial & Environmental Impact — Simulated Projection vs. Actual Kitchen Logs</div>
-                <div class="sp-sub">Strictly separating simulation-based projections from verified post-service closing logs</div>
+                <div class="sp-title">Financial & Environmental Impact — Estimated Model Projection vs. Recorded Kitchen Logs</div>
+                <div class="sp-sub">Separating model-based estimates (with 0.42 kg/meal and 2.5 kg CO₂e/kg assumptions) from recorded post-service logs</div>
             </div>
-            <span class="pill-emerald">{loop_stats['recorded_count']} Actual Kitchen Logs</span>
+            <span class="pill-emerald">{loop_stats['recorded_count']} Recorded Closings</span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:14px;">
             <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:14px 16px;">
-                <div style="font-size:11px;font-weight:700;color:#4F46E5;text-transform:uppercase;">Simulated Run-Rate (30d Est.)</div>
-                <div style="font-size:21px;font-weight:800;margin-top:5px;">₹{est_cost_saved * 30:,} <span style="font-size:12px;font-weight:600;color:#64748B;">/ mo</span></div>
-                <div style="font-size:12px;color:#475569;margin-top:3px;">{round(kg_saved * 30, 1)} kg food • {round(est_co2_saved * 30, 1)} kg CO₂e</div>
+                <div style="font-size:11px;font-weight:700;color:#4F46E5;text-transform:uppercase;">Est. 30-Day Model Run-Rate</div>
+                <div style="font-size:21px;font-weight:800;margin-top:5px;">₹{est_cost_saved * 30:,} <span style="font-size:12px;font-weight:600;color:#64748B;">/ mo (est.)</span></div>
+                <div style="font-size:12px;color:#475569;margin-top:3px;">~{round(kg_saved * 30, 1)} kg est. • ~{round(est_co2_saved * 30, 1)} kg CO₂e est.</div>
             </div>
             <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:12px;padding:14px 16px;">
-                <div style="font-size:11px;font-weight:700;color:#15803D;text-transform:uppercase;">Verified Cost Avoided</div>
+                <div style="font-size:11px;font-weight:700;color:#15803D;text-transform:uppercase;">Logged Surplus Cost Delta</div>
                 <div style="font-size:21px;font-weight:800;margin-top:5px;">₹{loop_stats['avoided_cost']:,}</div>
-                <div style="font-size:12px;color:#475569;margin-top:3px;">From {loop_stats['recorded_count']} actual kitchen closings</div>
+                <div style="font-size:12px;color:#475569;margin-top:3px;">From {loop_stats['recorded_count']} recorded kitchen closings</div>
             </div>
             <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:12px;padding:14px 16px;">
-                <div style="font-size:11px;font-weight:700;color:#059669;text-transform:uppercase;">Verified Waste & CO₂e Avoided</div>
-                <div style="font-size:21px;font-weight:800;margin-top:5px;">{loop_stats['avoided_kg']} kg <span style="font-size:12px;font-weight:600;color:#64748B;">({loop_stats['avoided_co2']} kg CO₂e)</span></div>
-                <div style="font-size:12px;color:#475569;margin-top:3px;">{loop_stats['avoided_meals']} actual meals saved</div>
+                <div style="font-size:11px;font-weight:700;color:#059669;text-transform:uppercase;">Logged Waste & Est. CO₂e</div>
+                <div style="font-size:21px;font-weight:800;margin-top:5px;">{loop_stats['avoided_kg']} kg <span style="font-size:12px;font-weight:600;color:#64748B;">(~{loop_stats['avoided_co2']} kg CO₂e est.)</span></div>
+                <div style="font-size:12px;color:#475569;margin-top:3px;">{loop_stats['avoided_meals']} meals vs 1.18x baseline</div>
             </div>
             <div style="background:#EEF2FF;border:1px solid #C7D2FE;border-radius:12px;padding:14px 16px;">
                 <div style="font-size:11px;font-weight:700;color:#3730A3;text-transform:uppercase;">Forecast-Linked Live MAE</div>
@@ -329,8 +327,8 @@ if nav_page == "Overview":
         st.markdown(f"""
         <div class="sp-panel">
             <div class="sp-panel-head">
-                <div><div class="sp-title">Demand Analytics — 30-Day Out-of-Sample Trajectory</div><div class="sp-sub">Actual meal demand vs Selected Winner ({esc(bundle['best_algo'])}) & Random Forest</div></div>
-                <span class="pill-indigo">{esc(bundle['best_algo'])} OOF MAE ±{bundle['benchmark']['best_mae']} meals</span>
+                <div><div class="sp-title">Demand Analytics — Validation Window Trajectory</div><div class="sp-sub">Actual meal demand vs Champion ({esc(bundle['best_algo'])}) & Ensemble ({res['ensemble_pred']} meals)</div></div>
+                <span class="pill-indigo">Champion {esc(bundle['best_algo'])} MAE ±{bundle['benchmark']['best_mae']}</span>
             </div>
             {render_demand_chart_svg(test_df)}
         </div>""", unsafe_allow_html=True)
@@ -338,7 +336,7 @@ if nav_page == "Overview":
         st.markdown(f"""
         <div class="sp-panel">
             <div class="sp-panel-head">
-                <div><div class="sp-title">Waste Distribution — Legacy Prep vs Quantile Backtest</div><div class="sp-sub">Historical surplus bars compared against Newsvendor quantile policy</div></div>
+                <div><div class="sp-title">Waste Distribution — Historical vs Quantile Backtest</div><div class="sp-sub">Recorded surplus bars compared against Newsvendor quantile policy</div></div>
                 <span class="pill-coral">{len(bundle['anomalies'])} Anomalies Flagged</span>
             </div>
             {render_waste_chart_svg(test_df)}
@@ -363,7 +361,7 @@ if nav_page == "Overview":
         st.markdown(f"""
         <div class="sp-panel">
             <div class="sp-panel-head">
-                <div><div class="sp-title">SmartPlate Explain — Quantile & Economic Drivers</div><div class="sp-sub">Why SmartPlate recommends {res['rec_prep']} meals for {esc(st.session_state.sim_day)}</div></div>
+                <div><div class="sp-title">SmartPlate Explain — Quantile, Ensemble & Economic Factors</div><div class="sp-sub">Why SmartPlate recommends {res['rec_prep']} meals for {esc(st.session_state.sim_day)}</div></div>
                 <span class="pill-emerald">Pinball Loss {cal['mean_pinball_loss']}</span>
             </div>
             {reasons_html}
@@ -401,7 +399,6 @@ elif nav_page == "What-If & Explain":
             if st.form_submit_button("Run What-If Comparison", type="primary", use_container_width=True):
                 st.session_state.update({"wif_day": wd, "wif_menu": wm, "wif_weather": ww, "wif_event": we, "wif_att": wa})
 
-    # Recompute immediately after form updates
     res = predict_and_optimize(
         bundle, day_map[st.session_state.sim_day], st.session_state.sim_att,
         st.session_state.sim_weather, st.session_state.sim_event, st.session_state.sim_menu,
@@ -434,7 +431,7 @@ elif nav_page == "What-If & Explain":
                 <div class="sp-title">What-If Kitchen Simulator — Quantile & Cost Exposure Comparison</div>
                 <div class="sp-sub">Comparing <b>Scenario A</b> ({esc(st.session_state.sim_weather)}, {st.session_state.sim_att:,} students) vs. <b>Scenario B</b> ({esc(st.session_state.wif_weather)}, {st.session_state.wif_att:,} students)</div>
             </div>
-            <span class="pill-coral">Avoided Over-Prep Exposure: ₹{avoided_overprep_risk:,}</span>
+            <span class="pill-coral">Est. Over-Prep Exposure Delta: ₹{avoided_overprep_risk:,}</span>
         </div>
         <table class="sp-table">
             <thead>
@@ -447,10 +444,16 @@ elif nav_page == "What-If & Explain":
             </thead>
             <tbody>
                 <tr>
-                    <td><b>Median Demand (q50) & 80% Band</b></td>
+                    <td><b>Quantile Median (q50) & 80% Band</b></td>
                     <td>{res['pred_meals']} meals <span style="color:#64748B;font-size:12px;">(q10–q90: {res['quantiles']['q10']}–{res['quantiles']['q90']})</span></td>
                     <td><b>{wif_res['pred_meals']} meals</b> <span style="color:#64748B;font-size:12px;">(q10–q90: {wif_res['quantiles']['q10']}–{wif_res['quantiles']['q90']})</span></td>
                     <td>{_fmt_delta(d_dem, " meals")}</td>
+                </tr>
+                <tr>
+                    <td><b>Weighted Ensemble Point Forecast</b></td>
+                    <td>{res['ensemble_pred']} meals <span style="color:#64748B;font-size:12px;">(GB {res['gb_pred']} • RF {res['rf_pred']} • KNN {res['knn_pred']})</span></td>
+                    <td><b>{wif_res['ensemble_pred']} meals</b> <span style="color:#64748B;font-size:12px;">(GB {wif_res['gb_pred']} • RF {wif_res['rf_pred']} • KNN {wif_res['knn_pred']})</span></td>
+                    <td>{_fmt_delta(wif_res['ensemble_pred'] - res['ensemble_pred'], " meals")}</td>
                 </tr>
                 <tr>
                     <td><b>Recommended Preparation (Fractile {res['crit_fractile']})</b></td>
@@ -459,13 +462,13 @@ elif nav_page == "What-If & Explain":
                     <td>{_fmt_delta(d_prep, " meals")}</td>
                 </tr>
                 <tr>
-                    <td><b>Expected Leftovers (Distribution)</b></td>
+                    <td><b>Est. Leftovers (Quantile Distribution)</b></td>
                     <td>{res['outcomes']['exp_leftover_meals']} meals ({res['outcomes']['exp_leftover_kg']} kg)</td>
                     <td><b>{wif_res['outcomes']['exp_leftover_meals']} meals</b> ({wif_res['outcomes']['exp_leftover_kg']} kg)</td>
                     <td>{_fmt_delta(d_wst, " meals", invert=True)}</td>
                 </tr>
                 <tr>
-                    <td><b>Expected Surplus / Shortage Cost</b></td>
+                    <td><b>Est. Surplus / Shortage Cost</b></td>
                     <td>₹{res['outcomes']['exp_surplus_cost']:,} surplus / ₹{res['outcomes']['exp_shortage_cost']:,} shortage</td>
                     <td><b>₹{wif_res['outcomes']['exp_surplus_cost']:,} surplus</b> / ₹{wif_res['outcomes']['exp_shortage_cost']:,} shortage</td>
                     <td>{_fmt_delta(d_cost, " ₹ surplus", invert=True)}</td>
@@ -475,7 +478,7 @@ elif nav_page == "What-If & Explain":
     </div>""", unsafe_allow_html=True)
 
     exp_target = st.radio(
-        "Inspect Quantile Breakdown & Historical Analogs For:",
+        "Inspect Quantile Breakdown & Nearest Historical Neighbors For:",
         ["Scenario A (Baseline Plan)", "Scenario B (What-If Challenge)"],
         horizontal=True,
     )
@@ -490,7 +493,7 @@ elif nav_page == "What-If & Explain":
             for r in active_exp["reasons"]
         )
         nbr_trs = "".join(
-            f'<tr><td>{esc(n["Date"])} ({esc(n["Day"])})</td><td>{n["Attendance"]}</td><td>{esc(n["Weather"])} / {esc(n["CampusEvent"])}</td><td><b>{n["ActualMeals"]} meals</b></td><td><span class="pill-indigo">{n["SimilarityPct"]}% match</span></td></tr>'
+            f'<tr><td>{esc(n["Date"])} ({esc(n["Day"])})</td><td>{n["Attendance"]}</td><td>{esc(n["Weather"])} / {esc(n["CampusEvent"])}</td><td><b>{n["ActualMeals"]} meals</b></td><td><span class="pill-indigo">{n["SimilarityPct"]}% heuristic sim.</span></td></tr>'
             for n in active_exp["neighbors"]
         )
         st.markdown(f"""
@@ -498,7 +501,7 @@ elif nav_page == "What-If & Explain":
             <div class="sp-panel-head">
                 <div>
                     <div class="sp-title">SmartPlate Explain — Demand Quantile Distribution</div>
-                    <div class="sp-sub">Out-of-sample 80% coverage: {cal['coverage_80_pct']}% | Mean pinball loss: {cal['mean_pinball_loss']}</div>
+                    <div class="sp-sub">Validation 80% coverage: {cal['coverage_80_pct']}% | Mean pinball loss: {cal['mean_pinball_loss']}</div>
                 </div>
                 <span class="pill-indigo">q50: {qs['q50']} meals</span>
             </div>
@@ -510,9 +513,9 @@ elif nav_page == "What-If & Explain":
                 <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px;"><div style="font-size:11px;font-weight:700;color:#64748B;">90th %ile</div><div style="font-size:17px;font-weight:800;">{qs['q90']}</div></div>
             </div>
             {reasons_html}
-            <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:#475569;margin:14px 0 8px;">Top 3 Closest Historical Service Days (Analogs)</div>
+            <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:#475569;margin:14px 0 8px;">Top 3 Closest Historical Service Days (KNN Distance)</div>
             <table class="sp-table">
-                <thead><tr><th>Past Date</th><th>Attendance</th><th>Conditions</th><th>Actual Consumed</th><th>Similarity</th></tr></thead>
+                <thead><tr><th>Past Date</th><th>Attendance</th><th>Conditions</th><th>Actual Consumed</th><th>Heuristic Similarity</th></tr></thead>
                 <tbody>{nbr_trs}</tbody>
             </table>
         </div>""", unsafe_allow_html=True)
@@ -522,8 +525,8 @@ elif nav_page == "What-If & Explain":
         <div class="sp-panel">
             <div class="sp-panel-head">
                 <div>
-                    <div class="sp-title">Model Feature Influence</div>
-                    <div class="sp-sub">Relative variance reduction share across canteen logs</div>
+                    <div class="sp-title">Random Forest Feature Importance (Associational)</div>
+                    <div class="sp-sub">Impurity-based split share across training features (not causal proof)</div>
                 </div>
                 <span class="pill-green">Drivers</span>
             </div>
@@ -540,8 +543,8 @@ elif nav_page == "Waste":
     avg_hw = round(sum(r["WasteMeals"] for r in dataset) / max(1, len(dataset)), 1)
     w1, w2, w3 = st.columns(3)
     w1.markdown(f'<div class="kpi-card kpi-waste"><div class="kpi-label">Historical Avg Waste</div><div class="kpi-number">{avg_hw} <span class="kpi-unit">meals/day</span></div><div class="kpi-foot"><span class="pill-slate">Historical</span> {round(sum(r["WasteKg"] for r in dataset), 1):,} kg total</div></div>', unsafe_allow_html=True)
-    w2.markdown(f'<div class="kpi-card kpi-prep"><div class="kpi-label">Expected Leftover (Dist.)</div><div class="kpi-number">{exp_leftover} <span class="kpi-unit">meals ({res["outcomes"]["exp_leftover_kg"]} kg)</span></div><div class="kpi-foot"><span class="pill-green">Quantile Integral</span> Surplus cost: ₹{res["outcomes"]["exp_surplus_cost"]}</div></div>', unsafe_allow_html=True)
-    w3.markdown(f'<div class="kpi-card kpi-money"><div class="kpi-label">Est. Surplus Reduction</div><div class="kpi-number">{meals_saved} <span class="kpi-unit">meals ({kg_saved} kg)</span></div><div class="kpi-foot"><span class="pill-emerald">Saved</span> vs legacy prep ({legacy_leftover} meals)</div></div>', unsafe_allow_html=True)
+    w2.markdown(f'<div class="kpi-card kpi-prep"><div class="kpi-label">Est. Leftover (Model Dist.)</div><div class="kpi-number">{exp_leftover} <span class="kpi-unit">meals ({res["outcomes"]["exp_leftover_kg"]} kg)</span></div><div class="kpi-foot"><span class="pill-green">Quantile Integral</span> Est. surplus cost: ₹{res["outcomes"]["exp_surplus_cost"]}</div></div>', unsafe_allow_html=True)
+    w3.markdown(f'<div class="kpi-card kpi-money"><div class="kpi-label">Est. Surplus Reduction</div><div class="kpi-number">{meals_saved} <span class="kpi-unit">meals ({kg_saved} kg)</span></div><div class="kpi-foot"><span class="pill-emerald">Est.</span> vs legacy prep ({legacy_leftover} meals)</div></div>', unsafe_allow_html=True)
 
     wc1, wc2 = st.columns([1.3, 1])
     wc1.markdown(f'<div class="sp-panel"><div class="sp-title">Surplus Reduction Trajectory</div><div class="sp-sub">Recorded surplus bars vs Quantile Newsvendor backtest</div>{render_waste_chart_svg(test_df)}</div>', unsafe_allow_html=True)
@@ -560,7 +563,7 @@ elif nav_page == "Optimizer":
     opt_l, opt_r = st.columns([1.3, 1])
     with opt_l:
         is_staff_locked = active_role == "Kitchen Staff"
-        lock_badge = " • Locked to Manager Policy" if is_staff_locked else ""
+        lock_badge = " • Locked in Kitchen Staff View" if is_staff_locked else ""
         st.markdown(f'<div class="sp-panel" style="margin-bottom:10px;"><div class="sp-title">Economic & Quantile Parameters{lock_badge}</div><div class="sp-sub" style="margin-bottom:0;">Changing prep cost or selling price dynamically shifts the Newsvendor demand percentile</div></div>', unsafe_allow_html=True)
         with st.form("opt_form"):
             oc1, oc2, oc3 = st.columns(3)
@@ -588,16 +591,16 @@ elif nav_page == "Optimizer":
         <div class="sp-panel">
             <div class="sp-panel-head"><div><div class="sp-title">Stage 2 & 3 — Optimal Preparation & Distribution Risk</div><div class="sp-sub">{esc(st.session_state.sim_day)} • {esc(st.session_state.sim_menu)}</div></div><span class="pill-green">Target Fractile {res['crit_fractile']}</span></div>
             <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px;">
-                <div class="kpi-card kpi-demand" style="margin:0;padding:14px;"><div class="kpi-label">Median Demand (q50)</div><div class="kpi-number" style="font-size:24px;">{res['pred_meals']}</div></div>
+                <div class="kpi-card kpi-demand" style="margin:0;padding:14px;"><div class="kpi-label">Quantile Median (q50)</div><div class="kpi-number" style="font-size:24px;">{res['pred_meals']}</div></div>
                 <div class="kpi-card kpi-prep" style="margin:0;padding:14px;"><div class="kpi-label">Recommended Prep</div><div class="kpi-number" style="font-size:24px;color:#15803D !important;">{res['rec_prep']}</div></div>
                 <div class="kpi-card kpi-money" style="margin:0;padding:14px;"><div class="kpi-label">Est. Contribution</div><div class="kpi-number" style="font-size:24px;">₹{est_margin:,}</div></div>
-                <div class="kpi-card kpi-waste" style="margin:0;padding:14px;"><div class="kpi-label">Expected Leftovers</div><div class="kpi-number" style="font-size:20px;">{out['exp_leftover_meals']} <span class="kpi-unit">meals (₹{out['exp_surplus_cost']})</span></div></div>
-                <div class="kpi-card" style="margin:0;padding:14px;background:#F8FAFC;"><div class="kpi-label">Expected Shortage</div><div class="kpi-number" style="font-size:20px;">{out['exp_shortage_meals']} <span class="kpi-unit">meals ({out['shortage_prob_pct']}%)</span></div></div>
-                <div class="kpi-card" style="margin:0;padding:14px;background:#F8FAFC;"><div class="kpi-label">Total Mismatch Cost</div><div class="kpi-number" style="font-size:20px;">₹{out['total_expected_mismatch_cost']:,}</div></div>
+                <div class="kpi-card kpi-waste" style="margin:0;padding:14px;"><div class="kpi-label">Est. Leftovers</div><div class="kpi-number" style="font-size:20px;">{out['exp_leftover_meals']} <span class="kpi-unit">meals (₹{out['exp_surplus_cost']})</span></div></div>
+                <div class="kpi-card" style="margin:0;padding:14px;background:#F8FAFC;"><div class="kpi-label">Est. Shortage</div><div class="kpi-number" style="font-size:20px;">{out['exp_shortage_meals']} <span class="kpi-unit">meals ({out['shortage_prob_pct']}%)</span></div></div>
+                <div class="kpi-card" style="margin:0;padding:14px;background:#F8FAFC;"><div class="kpi-label">Est. Mismatch Cost</div><div class="kpi-number" style="font-size:20px;">₹{out['total_expected_mismatch_cost']:,}</div></div>
             </div>
             <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:10px;padding:14px;">
                 <div style="font-size:13.5px;font-weight:700;color:#14532D;margin-bottom:4px;">Economic Decision Proof</div>
-                <div style="font-size:13px;color:#1E293B;line-height:1.55;">Underage margin loss C<sub>u</sub> = <b>₹{res['cu']}</b> vs net overage cost C<sub>o</sub> = <b>₹{res['co']}</b> sets the critical fractile at <b>{res['crit_fractile']}</b>. Interpolating the {int(round(res['crit_fractile']*100))}th demand percentile across [q10={res['quantiles']['q10']}, q50={res['quantiles']['q50']}, q90={res['quantiles']['q90']}] prescribes <b>{res['rec_prep']} meals</b>.</div>
+                <div style="font-size:13px;color:#1E293B;line-height:1.55;">Underage margin loss C<sub>u</sub> = <b>₹{res['cu']}</b> vs net overage cost C<sub>o</sub> = <b>₹{res['co']}</b> sets the critical fractile at <b>{res['crit_fractile']}</b>. Interpolating the {int(round(res['crit_fractile']*100))}th demand percentile across [q10={res['quantiles']['q10']}, q50={res['quantiles']['q50']}, q90={res['quantiles']['q90']}] prescribes <b>{res['rec_prep']} meals</b> (Weighted Ensemble point forecast: <b>{res['ensemble_pred']} meals</b>).</div>
             </div>
         </div>""", unsafe_allow_html=True)
 
@@ -641,9 +644,9 @@ elif nav_page == "Optimizer":
         ticket = (
             f"SMARTPLATE QUANTILE KITCHEN TICKET ({active_role.upper()})\n"
             f"Service Date: {target_dt.strftime('%Y-%m-%d')} ({synced_day_full}) | Menu: {st.session_state.sim_menu}\n"
-            f"Demand Band: q10={synced_res['quantiles']['q10']} | q50={synced_res['pred_meals']} | q90={synced_res['quantiles']['q90']}\n"
+            f"Demand Band: q10={synced_res['quantiles']['q10']} | q50={synced_res['pred_meals']} | q90={synced_res['quantiles']['q90']} | Ensemble={synced_res['ensemble_pred']}\n"
             f"RECOMMENDED PREP: {synced_res['rec_prep']} meals (Fractile {synced_res['crit_fractile']})\n"
-            f"Exp. Leftovers: {synced_res['outcomes']['exp_leftover_meals']} meals | Exp. Shortage: {synced_res['outcomes']['exp_shortage_meals']} meals\n"
+            f"Est. Leftovers: {synced_res['outcomes']['exp_leftover_meals']} meals | Est. Shortage: {synced_res['outcomes']['exp_shortage_meals']} meals\n"
         )
         b2.download_button("Download Kitchen Ticket (.txt)", ticket, file_name="smartplate_ticket.txt", use_container_width=True)
 
@@ -660,7 +663,7 @@ elif nav_page == "Optimizer":
         st.markdown(f'<div class="sp-panel"><div class="sp-title">Issued Forecasts Table (`forecasts`)</div><div class="sp-sub">Tracked pre-service predictions with verified date/day alignment</div>{body}</div>', unsafe_allow_html=True)
 
 # ==============================================================================
-# PAGE 5: MENU WASTE INTELLIGENCE & BENCHMARK
+# PAGE 5: MENU WASTE INTELLIGENCE, ENSEMBLE & BENCHMARK
 # ==============================================================================
 elif nav_page == "Menu & Benchmark":
     rrows = "".join(
@@ -698,17 +701,95 @@ elif nav_page == "Menu & Benchmark":
         </table>
     </div>""", unsafe_allow_html=True)
 
+    metrics_map = bundle["benchmark"].get("metrics_by_model", {})
+    scores = bundle["benchmark"]["mae_scores"]
+    best_a = bundle["best_algo"]
+    champ_status_note = (
+        "WeightedEnsemble outperformed individual models on chronological validation and is selected as champion."
+        if bundle.get("ensemble_won")
+        else f"Retained {esc(best_a)} as champion based on chronological validation metrics; WeightedEnsemble is shown alongside for comparison."
+    )
+
+    bench_rows_html = ""
+    bar_rows_html = ""
+    max_mae_val = max([float(v) for v in scores.values() if isinstance(v, (int, float))] + [1.0])
+
+    for algo, mae_val in scores.items():
+        m_stats = metrics_map.get(algo, {})
+        rmse_str = f"±{m_stats['rmse']}" if "rmse" in m_stats else "—"
+        r2_str = f"{m_stats['r2']:.4f}" if "r2" in m_stats else "—"
+        is_champ = (algo == best_a)
+        badge_html = (
+            "<span class='pill-green'>Selected Champion</span>"
+            if is_champ
+            else ("<span class='pill-indigo'>Ensemble</span>" if algo == "WeightedEnsemble" else "<span class='pill-slate'>Benchmarked</span>")
+        )
+        bench_rows_html += (
+            f"<tr><td><b>{esc(algo)}</b></td>"
+            f"<td><b>±{mae_val} meals</b></td>"
+            f"<td>{rmse_str}</td>"
+            f"<td>{r2_str}</td>"
+            f"<td>{badge_html}</td></tr>"
+        )
+        pct = max(6.0, min(100.0, (float(mae_val) / max_mae_val) * 100.0))
+        bar_color = "#15803D" if is_champ else ("#4F46E5" if algo == "WeightedEnsemble" else "#64748B")
+        bar_rows_html += (
+            f"<div style='margin-bottom:10px;'>"
+            f"<div style='display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px;'>"
+            f"<b>{esc(algo)}</b><span>MAE ±{mae_val} meals</span></div>"
+            f"<div style='background:#E2E8F0;border-radius:999px;height:10px;overflow:hidden;'>"
+            f"<div style='width:{pct:.1f}%;background:{bar_color};height:100%;border-radius:999px;'></div></div></div>"
+        )
+
+    st.markdown(f"""
+    <div class="sp-panel">
+        <div class="sp-panel-head">
+            <div>
+                <div class="sp-title">{esc(ENSEMBLE_DISPLAY_LABEL)}</div>
+                <div class="sp-sub">Selected Champion: <b>{esc(best_a)}</b> • {champ_status_note}</div>
+            </div>
+            <span class="pill-indigo">Champion: {esc(best_a)}</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:16px;">
+            <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:10px;padding:12px;">
+                <div style="font-size:11px;font-weight:700;color:#15803D;">SELECTED CHAMPION</div>
+                <div style="font-size:16px;font-weight:800;margin-top:4px;">{esc(best_a)}</div>
+            </div>
+            <div style="background:#EEF2FF;border:1px solid #C7D2FE;border-radius:10px;padding:12px;">
+                <div style="font-size:11px;font-weight:700;color:#3730A3;">ENSEMBLE FORECAST</div>
+                <div style="font-size:18px;font-weight:800;margin-top:4px;">{res['ensemble_pred']} meals</div>
+            </div>
+            <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px;">
+                <div style="font-size:11px;font-weight:700;color:#475569;">GRADIENT BOOSTING</div>
+                <div style="font-size:16px;font-weight:800;margin-top:4px;">{res['gb_pred']} meals <span style="font-size:11px;color:#4F46E5;">(W1={w_gb_pct}%)</span></div>
+            </div>
+            <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px;">
+                <div style="font-size:11px;font-weight:700;color:#475569;">RANDOM FOREST</div>
+                <div style="font-size:16px;font-weight:800;margin-top:4px;">{res['rf_pred']} meals <span style="font-size:11px;color:#4F46E5;">(W2={w_rf_pct}%)</span></div>
+            </div>
+            <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px;">
+                <div style="font-size:11px;font-weight:700;color:#475569;">WEIGHTED KNN</div>
+                <div style="font-size:16px;font-weight:800;margin-top:4px;">{res['knn_pred']} meals <span style="font-size:11px;color:#4F46E5;">(W3={w_knn_pct}%)</span></div>
+            </div>
+        </div>
+        <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px 14px;font-size:13px;color:#1E293B;line-height:1.5;">
+            <b>How the Ensemble Works:</b> {esc(res['ensemble_explanation'])}
+        </div>
+    </div>""", unsafe_allow_html=True)
+
     ic1, ic2 = st.columns(2)
     ic1.markdown(f'<div class="sp-panel"><div class="sp-title">Average Daily Demand by Menu</div><div class="sp-sub">Historical consumption volume</div>{render_menu_bars(menu_stats, "AvgDemand", "meals/day", ["#4F46E5", "#0EA5E9", "#15803D", "#059669", "#F59E0B"])}</div>', unsafe_allow_html=True)
 
-    scores = bundle["benchmark"]["mae_scores"]
-    best_a = bundle["best_algo"]
-    bench_trs = "".join(
-        f'<tr><td><b>{esc(algo)}</b></td><td>±{mae} meals</td><td>{"<span class=\'pill-green\'>Winner Selected</span>" if algo==best_a else "<span class=\'pill-slate\'>Benchmarked</span>"}</td></tr>'
-        for algo, mae in scores.items()
-    )
-    ic2.markdown(f"""<div class="sp-panel"><div class="sp-title">Chronological Walk-Forward Benchmark ({bundle['benchmark']['n_folds']} Windows)</div><div class="sp-sub">Selected Winner: <b>{esc(best_a)}</b> • 80% Quantile Coverage: <b>{cal['coverage_80_pct']}%</b></div>
-    <table class="sp-table"><thead><tr><th>Algorithm</th><th>Out-of-Fold MAE</th><th>Status</th></tr></thead><tbody>{bench_trs}</tbody></table></div>""", unsafe_allow_html=True)
+    ic2.markdown(f"""<div class="sp-panel">
+        <div class="sp-title">Chronological Validation Benchmark ({bundle['benchmark']['n_folds']} Windows)</div>
+        <div class="sp-sub">Selected Champion: <b>{esc(best_a)}</b> • 80% Quantile Coverage: <b>{cal['coverage_80_pct']}%</b></div>
+        <table class="sp-table" style="margin-bottom:14px;">
+            <thead><tr><th>Approach</th><th>MAE</th><th>RMSE</th><th>R²</th><th>Status</th></tr></thead>
+            <tbody>{bench_rows_html}</tbody>
+        </table>
+        <div style="font-size:12px;font-weight:700;color:#334155;margin-bottom:8px;">MAE Comparison Chart (Lower MAE = Lower Error)</div>
+        {bar_rows_html}
+    </div>""", unsafe_allow_html=True)
 
 # ==============================================================================
 # PAGE 6: CLOSED-LOOP LEARNING, REPLENISHMENT & CHAMPION-CHALLENGER
@@ -747,7 +828,7 @@ elif nav_page == "Closed-Loop Data":
             kp = c_prep.number_input("Initial Prepared", 20, 2000, default_prep_qty)
             krep = c_rep.number_input("Mid-Shift Replenished", 0, 1000, 0)
             ks = c_cons.number_input("Actual Consumed", 10, 2500, min(res["pred_meals"], default_prep_qty))
-            submitted_closing = st.form_submit_button("Submit Closing & Run Champion–Challenger", type="primary", use_container_width=True)
+            submitted_closing = st.form_submit_button("Submit Closing & Evaluate Champion–Challenger", type="primary", use_container_width=True)
 
         if submitted_closing:
             try:
@@ -765,7 +846,7 @@ elif nav_page == "Closed-Loop Data":
                     active_role,
                 )
                 st.cache_data.clear()
-                st.success(f"Closing logged (Waste: {out_res['actual_waste']} meals). Retraining evaluated!")
+                st.success(f"Closing logged (Waste: {out_res['actual_waste']} meals). Reloaded dataset and evaluated champion-challenger!")
                 st.rerun()
             except ValueError as err:
                 st.error(str(err))
@@ -786,7 +867,7 @@ elif nav_page == "Closed-Loop Data":
             <div class="sp-panel-head">
                 <div>
                     <div class="sp-title">Linked Closing Logs (`closing_logs` ⋈ `forecasts`)</div>
-                    <div class="sp-sub">Atomic post-service consumption, replenishment, and forecast error</div>
+                    <div class="sp-sub">Post-service consumption, replenishment, and forecast error</div>
                 </div>
                 <span class="pill-emerald">{loop_stats['recorded_count']} Logged</span>
             </div>
@@ -803,7 +884,7 @@ elif nav_page == "Closed-Loop Data":
             <div class="sp-panel-head">
                 <div>
                     <div class="sp-title">Champion–Challenger Model Registry (`model_registry`)</div>
-                    <div class="sp-sub">Active Champion: <b>{esc(bundle['version_id'])}</b> • Rejected models are never activated</div>
+                    <div class="sp-sub">Active Champion: <b>{esc(bundle['version_id'])}</b> • Rejected candidates are not promoted</div>
                 </div>
                 <span class="pill-indigo">Validation Gate</span>
             </div>
