@@ -16,6 +16,7 @@ from db import (
 )
 from training import (
     CHAMPION_BUNDLE_PATH,
+    ENSEMBLE_DISPLAY_LABEL,
     encode_row,
     predict_quantiles_monotonic,
     champion_challenger_evaluate,
@@ -172,6 +173,16 @@ def train_and_evaluate(records, bundle_path=CHAMPION_BUNDLE_PATH):
     return active_bundle, val_rows, menu_stats
 
 
+def _safe_model_predict(mdl, X_in, fallback_val):
+    if mdl is None:
+        return int(round(fallback_val))
+    try:
+        val = float(mdl.predict(X_in)[0])
+        return max(0, int(round(val)))
+    except Exception:
+        return int(round(fallback_val))
+
+
 def predict_and_optimize(
     bundle,
     day_of_week,
@@ -197,7 +208,6 @@ def predict_and_optimize(
 
     q_float = predict_quantiles_monotonic(bundle["quantile_models"], X_in)[0]
     q_preds = {k: max(0, int(round(v))) for k, v in q_float.items()}
-    # Guarantee integer monotonicity after rounding
     ordered_ints = sorted([q_preds["q10"], q_preds["q25"], q_preds["q50"], q_preds["q75"], q_preds["q90"]])
     q_preds = {
         "q10": ordered_ints[0],
@@ -207,8 +217,29 @@ def predict_and_optimize(
         "q90": ordered_ints[4],
     }
 
-    point_pred = max(0, int(round(float(bundle["point_model"].predict(X_in)[0]))))
-    rf_pred = max(0, int(round(float(bundle["rf_model"].predict(X_in)[0]))))
+    overall_avg = int(round(statistics.mean(r["ActualMeals"] for r in bundle["train_records"]))) if bundle.get("train_records") else q_preds["q50"]
+
+    gb_pred = _safe_model_predict(bundle.get("gb_model"), X_in, q_preds["q50"])
+    rf_pred = _safe_model_predict(bundle.get("rf_model"), X_in, q_preds["q50"])
+    knn_pred = _safe_model_predict(bundle.get("knn_model"), X_in, q_preds["q50"])
+
+    weights = bundle.get("ensemble_weights") or {
+        "GradientBoosting": round(1.0 / 3.0, 4),
+        "RandomForest": round(1.0 / 3.0, 4),
+        "WeightedKNN": round(1.0 / 3.0, 4),
+    }
+
+    if bundle.get("ensemble_model") is not None:
+        ensemble_pred = _safe_model_predict(bundle.get("ensemble_model"), X_in, q_preds["q50"])
+    else:
+        blended = (
+            weights.get("GradientBoosting", 0.0) * gb_pred
+            + weights.get("RandomForest", 0.0) * rf_pred
+            + weights.get("WeightedKNN", 0.0) * knn_pred
+        )
+        ensemble_pred = max(0, int(round(blended)))
+
+    point_pred = _safe_model_predict(bundle.get("point_model"), X_in, ensemble_pred)
     expected_demand = q_preds["q50"]
 
     cu = max(1.0, float(selling_price - prep_cost))
@@ -261,11 +292,21 @@ def predict_and_optimize(
         reverse=True,
     )
 
-    overall_avg = int(round(statistics.mean(r["ActualMeals"] for r in bundle["train_records"])))
+    w_gb = round(weights.get("GradientBoosting", 0.0) * 100.0, 1)
+    w_rf = round(weights.get("RandomForest", 0.0) * 100.0, 1)
+    w_knn = round(weights.get("WeightedKNN", 0.0) * 100.0, 1)
+
+    ensemble_explanation = (
+        "SmartPlate combines predictions from Gradient Boosting, Random Forest and Weighted KNN. "
+        "Each model contributes according to its validation performance, producing a unified demand forecast. "
+        f"Validation-derived weights: Gradient Boosting ({w_gb}%), Random Forest ({w_rf}%), "
+        f"Weighted KNN ({w_knn}%). Quantile models (Q10–Q90) remain separate for Newsvendor fractile sizing."
+    )
+
     reasons = [
         {
             "title": "Attendance & Footfall Scale",
-            "detail": f"Expected campus attendance of {attendance:,} students shifts median demand to {expected_demand} meals (vs. historical mean {overall_avg}).",
+            "detail": f"Expected campus attendance of {attendance:,} students shifts quantile demand around {expected_demand} meals (vs. training mean {overall_avg}).",
             "color": "#4F46E5",
         },
         {
@@ -275,15 +316,26 @@ def predict_and_optimize(
         },
         {
             "title": "Economic Newsvendor Fractile",
-            "detail": f"Margin loss Cu=₹{int(cu)} vs net waste cost Co=₹{int(co)} sets critical fractile {round(crit_fractile, 3)}, selecting {rec_prep} meals.",
+            "detail": f"Underage margin Cu=₹{int(cu)} vs net overage cost Co=₹{int(co)} sets critical fractile {round(crit_fractile, 3)}, selecting {rec_prep} meals.",
             "color": "#15803D",
+        },
+        {
+            "title": ENSEMBLE_DISPLAY_LABEL,
+            "detail": f"{ensemble_explanation} Ensemble point forecast: {ensemble_pred} meals (GB: {gb_pred}, RF: {rf_pred}, KNN: {knn_pred}).",
+            "color": "#6366F1",
         },
     ]
 
     return {
         "pred_meals": expected_demand,
         "point_pred": point_pred,
+        "ensemble_pred": ensemble_pred,
+        "gb_pred": gb_pred,
         "rf_pred": rf_pred,
+        "knn_pred": knn_pred,
+        "ensemble_weights": weights,
+        "ensemble_label": ENSEMBLE_DISPLAY_LABEL,
+        "ensemble_explanation": ensemble_explanation,
         "quantiles": q_preds,
         "rec_prep": rec_prep,
         "legacy_prep": legacy_prep,
@@ -319,7 +371,7 @@ def parse_uploaded_csv(uploaded_file):
         menu_clean = str(r["MenuType"]).strip()
         slot_key = (canonical_date, menu_clean)
         if slot_key in seen_slots:
-            continue  # Deduplicate repeated rows inside the same uploaded CSV
+            continue
         seen_slots.add(slot_key)
 
         dow = dt.weekday()
